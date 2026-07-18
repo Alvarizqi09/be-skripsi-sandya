@@ -11,85 +11,30 @@ from PIL import Image
 # Must be registered before loading the model that uses them.
 # ==============================================================================
 
-class ChannelAttention(tf.keras.layers.Layer):
-    """Channel Attention Module - bagian dari CBAM.
-    Menggunakan Global Average Pooling dan Global Max Pooling
-    untuk menghasilkan attention map pada dimensi channel."""
-    
-    def __init__(self, ratio=8, **kwargs):
-        super(ChannelAttention, self).__init__(**kwargs)
-        self.ratio = ratio
-
-    def build(self, input_shape):
-        channel = input_shape[-1]
-        self.shared_dense = tf.keras.layers.Dense(
-            channel // self.ratio, activation='relu',
-            kernel_initializer='he_normal',
-            kernel_regularizer=tf.keras.regularizers.l2(1e-4)
-        )
-        self.shared_fc = tf.keras.layers.Dense(
-            channel, activation='sigmoid',
-            kernel_initializer='he_normal'
-        )
-        super(ChannelAttention, self).build(input_shape)
-
-    def call(self, x):
-        avg_pool = tf.keras.layers.GlobalAveragePooling2D()(x)
-        max_pool = tf.keras.layers.GlobalMaxPooling2D()(x)
-        avg_dense = self.shared_dense(avg_pool)
-        max_dense = self.shared_dense(max_pool)
-        avg_out = self.shared_fc(avg_dense)
-        max_out = self.shared_fc(max_dense)
-        cbam_feature = tf.keras.layers.Add()([avg_out, max_out])
-        cbam_feature = tf.keras.layers.Reshape((1, 1, -1))(cbam_feature)
-        return tf.keras.layers.Multiply()([x, cbam_feature])
-
-    def get_config(self):
-        config = super(ChannelAttention, self).get_config()
-        config.update({"ratio": self.ratio})
-        return config
-
-
+@tf.keras.utils.register_keras_serializable()
 class SpatialAttention(tf.keras.layers.Layer):
-    """Spatial Attention Module - bagian dari CBAM.
-    Menggunakan average pooling dan max pooling pada dimensi channel
-    untuk menghasilkan attention map pada dimensi spasial."""
-    
     def __init__(self, **kwargs):
         super(SpatialAttention, self).__init__(**kwargs)
+        self.conv = tf.keras.layers.Conv2D(filters=1, kernel_size=7, strides=1, padding='same', activation='sigmoid')
 
-    def build(self, input_shape):
-        self.concat = tf.keras.layers.Concatenate(axis=-1)
-        self.conv = tf.keras.layers.Conv2D(
-            1, kernel_size=7, padding='same', activation='sigmoid',
-            kernel_initializer='he_normal'
-        )
-        super(SpatialAttention, self).build(input_shape)
-
-    def call(self, x):
-        avg_pool = tf.keras.backend.mean(x, axis=-1, keepdims=True)
-        max_pool = tf.keras.backend.max(x, axis=-1, keepdims=True)
-        concat = self.concat([avg_pool, max_pool])
-        cbam_feature = self.conv(concat)
-        return tf.keras.layers.Multiply()([x, cbam_feature])
-
-    def get_config(self):
-        config = super(SpatialAttention, self).get_config()
-        return config
-
+    def call(self, inputs):
+        avg_pool = tf.reduce_mean(inputs, axis=-1, keepdims=True)
+        max_pool = tf.reduce_max(inputs, axis=-1, keepdims=True)
+        concat = tf.concat([avg_pool, max_pool], axis=-1)
+        return inputs * self.conv(concat)
 
 # ==============================================================================
 # App Configuration
 # ==============================================================================
-IMG_SIZE = (224, 224)
+IMG_SIZE = (448, 448)
 
 # Nama kelas sesuai dataset Cassava Leaf Disease Classification
 CLASS_NAMES = [
     "Cassava Bacterial Blight (CBB)",
     "Cassava Brown Streak Disease (CBSD)",
     "Cassava Green Mottle (CGM)",
-    "Cassava Mosaic Disease (CMD)",
     "Healthy",
+    "Cassava Mosaic Disease (CMD)"
 ]
 
 # Deskripsi penyakit untuk response API
@@ -169,24 +114,28 @@ DISEASE_INFO = {
 # ==============================================================================
 # Load Model
 # ==============================================================================
-MODEL_PATH = os.environ.get(
-    "MODEL_PATH",
-    os.path.join(os.path.dirname(os.path.abspath(__file__)), "cassava_efficientnetb0_cbam.keras")
+CONFIG_PATH = os.environ.get(
+    "CONFIG_PATH",
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.json")
+)
+WEIGHTS_PATH = os.environ.get(
+    "WEIGHTS_PATH",
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "model.weights.h5")
 )
 
-print(f"Loading model from: {MODEL_PATH}")
+print(f"Loading model config from: {CONFIG_PATH}")
+print(f"Loading model weights from: {WEIGHTS_PATH}")
 
 # Register custom objects sebelum load model
 custom_objects = {
-    "ChannelAttention": ChannelAttention,
     "SpatialAttention": SpatialAttention,
 }
 
-model = tf.keras.models.load_model(
-    MODEL_PATH,
-    custom_objects=custom_objects,
-    compile=False,  # Skip optimizer loading — kita hanya butuh inference
-)
+with open(CONFIG_PATH, "r") as f:
+    model_json = f.read()
+
+model = tf.keras.models.model_from_json(model_json, custom_objects=custom_objects)
+model.load_weights(WEIGHTS_PATH)
 print("Model loaded successfully!")
 
 # ==============================================================================
@@ -238,9 +187,9 @@ def predict():
         img = Image.open(io.BytesIO(image_bytes)).convert("RGB")
         img = img.resize(IMG_SIZE)
 
-        # Convert to numpy array dan preprocess sesuai EfficientNet
+        # Convert to numpy array
         img_array = np.array(img, dtype=np.float32)
-        img_array = tf.keras.applications.efficientnet.preprocess_input(img_array)
+        # EfficientNet in TF2 expects inputs in [0, 255] and processes them internally.
         img_array = np.expand_dims(img_array, axis=0)  # Add batch dimension
 
         # Run prediction
@@ -290,4 +239,4 @@ if __name__ == "__main__":
     port = int(os.environ.get("PORT", 5000))
     debug = os.environ.get("FLASK_DEBUG", "false").lower() == "true"
     print(f"Starting server on port {port}...")
-    app.run(host="0.0.0.0", port=port, debug=debug)
+    app.run(host="127.0.0.1", port=port, debug=debug)
