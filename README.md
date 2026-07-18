@@ -32,7 +32,7 @@ Jika keluar versi Python dan pip, berarti instalasi berhasil.
 Buka terminal di folder yang diinginkan, lalu jalankan:
 
 ```bash
-git clone <URL_REPO_BACKEND>
+git clone https://github.com/Alvarizqi09/be-skripsi-sandya.git
 cd be-skripsi
 ```
 
