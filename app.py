@@ -27,7 +27,15 @@ class SpatialAttention(tf.keras.layers.Layer):
 # App Configuration
 # ==============================================================================
 IMG_SIZE = (448, 448)
-CONFIDENCE_THRESHOLD = 0.55  # Jika confidence di bawah 55%, dianggap bukan daun singkong
+
+# ==============================================================================
+# Multi-layer filtering untuk deteksi "Unidentified Object"
+# Tiga lapis filter: (1) warna hijau dominan, (2) margin top-1 vs top-2, (3) confidence
+# Jika SATU SAJA gagal -> Unidentified Object
+# ==============================================================================
+CONFIDENCE_THRESHOLD = 0.65    # Confidence minimum untuk dianggap valid
+MARGIN_THRESHOLD = 0.12        # Selisih minimum top-1 vs top-2 (12%), kalau terlalu kecil -> model bingung
+GREEN_RATIO_THRESHOLD = 0.18   # Minimal 18% pixel harus dominan hijau
 
 # Nama kelas sesuai dataset Cassava Leaf Disease Classification
 CLASS_NAMES = [
@@ -134,6 +142,21 @@ WEIGHTS_PATH = os.environ.get(
     os.path.join(os.path.dirname(os.path.abspath(__file__)), "model.weights.h5")
 )
 
+# ==============================================================================
+# Helper: Cek apakah gambar dominan warna hijau (daun)
+# ==============================================================================
+def is_mostly_green(img_array, threshold=GREEN_RATIO_THRESHOLD):
+    """
+    Cek apakah gambar memiliki cukup pixel hijau dominan.
+    Pixel dianggap hijau jika channel G > R dan G > B.
+    """
+    # img_array shape: (H, W, 3) dengan nilai RGB [0-255]
+    r, g, b = img_array[:, :, 0], img_array[:, :, 1], img_array[:, :, 2]
+    # Pixel hijau: G > R dan G > B
+    green_mask = (g > r) & (g > b)
+    green_ratio = np.mean(green_mask)
+    return green_ratio >= threshold, float(green_ratio)
+
 print(f"Loading model config from: {CONFIG_PATH}")
 print(f"Loading model weights from: {WEIGHTS_PATH}")
 
@@ -203,13 +226,29 @@ def predict():
         # EfficientNet in TF2 expects inputs in [0, 255] and processes them internally.
         img_array = np.expand_dims(img_array, axis=0)  # Add batch dimension
 
-        # Run prediction
+        # ---- Layer 1: Cek warna hijau dominan ----
+        green_ok, green_ratio = is_mostly_green(np.array(img))
+
+        # ---- Layer 2 & 3: Run prediction + margin check ----
         predictions = model.predict(img_array)
         predicted_index = int(np.argmax(predictions[0]))
         confidence = float(np.max(predictions[0]))
 
-        # Jika confidence di bawah threshold, anggap sebagai objek tidak dikenal
+        # Hitung margin top-1 vs top-2
+        sorted_probs = np.sort(predictions[0])[::-1]
+        margin = float(sorted_probs[0] - sorted_probs[1])
+
+        # Tentukan alasan penolakan (untuk response)
+        reject_reasons = []
+        if not green_ok:
+            reject_reasons.append(f"Warna hijau terlalu sedikit ({green_ratio * 100:.1f}%, minimal {GREEN_RATIO_THRESHOLD * 100:.0f}%)")
+        if margin < MARGIN_THRESHOLD:
+            reject_reasons.append(f"Model terlalu ragu (margin top-1 vs top-2: {margin * 100:.1f}%, minimal {MARGIN_THRESHOLD * 100:.0f}%)")
         if confidence < CONFIDENCE_THRESHOLD:
+            reject_reasons.append(f"Confidence terlalu rendah ({confidence * 100:.1f}%, minimal {CONFIDENCE_THRESHOLD * 100:.0f}%)")
+
+        # Jika ada satu saja lapis yang gagal -> Unidentified Object
+        if reject_reasons:
             predicted_class = "Unidentified Object"
         else:
             predicted_class = CLASS_NAMES[predicted_index]
@@ -226,22 +265,25 @@ def predict():
             "treatment": disease_info.get("treatment", []),
         }
 
-        # Add all_probabilities, termasuk kelas "Unidentified Object" jika confidence rendah
+        # Add all_probabilities
+        response["all_probabilities"] = {
+            CLASS_NAMES[i]: round(float(predictions[0][i]), 4)
+            for i in range(len(CLASS_NAMES))
+        }
+
         if predicted_class == "Unidentified Object":
-            response["all_probabilities"] = {
-                CLASS_NAMES[i]: round(float(predictions[0][i]), 4)
-                for i in range(len(CLASS_NAMES))
-            }
-            response["message"] = f"Gambar tidak terdeteksi sebagai daun singkong. Confidence tertinggi hanya {confidence * 100:.2f}% (threshold: {CONFIDENCE_THRESHOLD * 100:.0f}%). Silakan upload gambar daun singkong."
+            response["green_ratio"] = round(green_ratio, 4)
+            response["margin"] = round(margin, 4)
+            response["reject_reasons"] = reject_reasons
+            response["message"] = (
+                f"Gambar tidak terdeteksi sebagai daun singkong. "
+                f"Alasan: {'; '.join(reject_reasons)}. "
+                f"Silakan upload gambar daun singkong yang jelas."
+            )
+        elif predicted_class == "Healthy":
+            response["message"] = f"Daun singkong terdeteksi sehat dengan tingkat keyakinan {confidence * 100:.2f}%"
         else:
-            response["all_probabilities"] = {
-                CLASS_NAMES[i]: round(float(predictions[0][i]), 4)
-                for i in range(len(CLASS_NAMES))
-            }
-            if predicted_class == "Healthy":
-                response["message"] = f"Daun singkong terdeteksi sehat dengan tingkat keyakinan {confidence * 100:.2f}%"
-            else:
-                response["message"] = f"Terdeteksi penyakit {predicted_class} dengan tingkat keyakinan {confidence * 100:.2f}%"
+            response["message"] = f"Terdeteksi penyakit {predicted_class} dengan tingkat keyakinan {confidence * 100:.2f}%"
 
         return jsonify(response)
 
