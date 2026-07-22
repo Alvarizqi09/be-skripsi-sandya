@@ -27,6 +27,7 @@ class SpatialAttention(tf.keras.layers.Layer):
 # App Configuration
 # ==============================================================================
 IMG_SIZE = (448, 448)
+CONFIDENCE_THRESHOLD = 0.55  # Jika confidence di bawah 55%, dianggap bukan daun singkong
 
 # Nama kelas sesuai dataset Cassava Leaf Disease Classification
 CLASS_NAMES = [
@@ -107,6 +108,16 @@ DISEASE_INFO = {
             "Lakukan monitoring rutin",
             "Jaga kebersihan lahan",
             "Gunakan stek berkualitas untuk penanaman berikutnya"
+        ]
+    },
+    "Unidentified Object": {
+        "description": "Gambar yang diunggah tidak terdeteksi sebagai daun singkong. Model hanya dapat mengidentifikasi daun singkong dan penyakit-penyakitnya.",
+        "symptoms": [],
+        "treatment": [
+            "Pastikan gambar yang diunggah adalah daun singkong",
+            "Gunakan gambar dengan pencahayaan yang baik",
+            "Pastikan daun terlihat jelas tanpa banyak objek lain",
+            "Ambil foto dari jarak dekat agar detail daun terlihat"
         ]
     }
 }
@@ -197,8 +208,11 @@ def predict():
         predicted_index = int(np.argmax(predictions[0]))
         confidence = float(np.max(predictions[0]))
 
-        # Get class name
-        predicted_class = CLASS_NAMES[predicted_index]
+        # Jika confidence di bawah threshold, anggap sebagai objek tidak dikenal
+        if confidence < CONFIDENCE_THRESHOLD:
+            predicted_class = "Unidentified Object"
+        else:
+            predicted_class = CLASS_NAMES[predicted_index]
 
         # Get disease info
         disease_info = DISEASE_INFO.get(predicted_class, {})
@@ -210,17 +224,24 @@ def predict():
             "description": disease_info.get("description", ""),
             "symptoms": disease_info.get("symptoms", []),
             "treatment": disease_info.get("treatment", []),
-            "all_probabilities": {
+        }
+
+        # Add all_probabilities, termasuk kelas "Unidentified Object" jika confidence rendah
+        if predicted_class == "Unidentified Object":
+            response["all_probabilities"] = {
                 CLASS_NAMES[i]: round(float(predictions[0][i]), 4)
                 for i in range(len(CLASS_NAMES))
             }
-        }
-
-        # Add message
-        if predicted_class == "Healthy":
-            response["message"] = f"Daun singkong terdeteksi sehat dengan tingkat keyakinan {confidence * 100:.2f}%"
+            response["message"] = f"Gambar tidak terdeteksi sebagai daun singkong. Confidence tertinggi hanya {confidence * 100:.2f}% (threshold: {CONFIDENCE_THRESHOLD * 100:.0f}%). Silakan upload gambar daun singkong."
         else:
-            response["message"] = f"Terdeteksi penyakit {predicted_class} dengan tingkat keyakinan {confidence * 100:.2f}%"
+            response["all_probabilities"] = {
+                CLASS_NAMES[i]: round(float(predictions[0][i]), 4)
+                for i in range(len(CLASS_NAMES))
+            }
+            if predicted_class == "Healthy":
+                response["message"] = f"Daun singkong terdeteksi sehat dengan tingkat keyakinan {confidence * 100:.2f}%"
+            else:
+                response["message"] = f"Terdeteksi penyakit {predicted_class} dengan tingkat keyakinan {confidence * 100:.2f}%"
 
         return jsonify(response)
 
