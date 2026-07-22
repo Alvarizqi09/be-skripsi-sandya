@@ -1,5 +1,6 @@
 import os
 import io
+import cv2
 import numpy as np
 import tensorflow as tf
 from flask import Flask, request, jsonify
@@ -30,12 +31,12 @@ IMG_SIZE = (448, 448)
 
 # ==============================================================================
 # Multi-layer filtering untuk deteksi "Unidentified Object"
-# Tiga lapis filter: (1) warna hijau dominan, (2) margin top-1 vs top-2, (3) confidence
+# Tiga lapis filter: (1) warna tanaman (HSV), (2) margin top-1 vs top-2, (3) confidence
 # Jika SATU SAJA gagal -> Unidentified Object
 # ==============================================================================
 CONFIDENCE_THRESHOLD = 0.65    # Confidence minimum untuk dianggap valid
 MARGIN_THRESHOLD = 0.12        # Selisih minimum top-1 vs top-2 (12%), kalau terlalu kecil -> model bingung
-GREEN_RATIO_THRESHOLD = 0.18   # Minimal 18% pixel harus dominan hijau
+PLANT_COLOR_RATIO = 0.15       # Minimal 15% pixel dalam range warna tanaman (hijau, kuning, coklat)
 
 # Nama kelas sesuai dataset Cassava Leaf Disease Classification
 CLASS_NAMES = [
@@ -143,19 +144,31 @@ WEIGHTS_PATH = os.environ.get(
 )
 
 # ==============================================================================
-# Helper: Cek apakah gambar dominan warna hijau (daun)
+# Helper: Cek apakah gambar mengandung warna tanaman (HSV-based)
+# Mencakup hijau (daun sehat), kuning (daun sakit), dan coklat (tanah/batang)
 # ==============================================================================
-def is_mostly_green(img_array, threshold=GREEN_RATIO_THRESHOLD):
+def is_plant_image(img_array, threshold=PLANT_COLOR_RATIO):
     """
-    Cek apakah gambar memiliki cukup pixel hijau dominan.
-    Pixel dianggap hijau jika channel G > R dan G > B.
+    Deteksi warna tanaman menggunakan ruang warna HSV.
+    Range mencakup: hijau daun sehat, kuning daun berpenyakit, dan coklat tanah.
     """
     # img_array shape: (H, W, 3) dengan nilai RGB [0-255]
-    r, g, b = img_array[:, :, 0], img_array[:, :, 1], img_array[:, :, 2]
-    # Pixel hijau: G > R dan G > B
-    green_mask = (g > r) & (g > b)
-    green_ratio = np.mean(green_mask)
-    return green_ratio >= threshold, float(green_ratio)
+    # OpenCV pakai BGR, konversi dari RGB
+    bgr = cv2.cvtColor(img_array, cv2.COLOR_RGB2BGR)
+    hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
+
+    # Range warna tanaman: hijau, kuning, coklat muda
+    lower_color = np.array([20, 40, 40])
+    upper_color = np.array([100, 255, 255])
+
+    # Mask: piksel dalam range jadi putih (255), sisanya hitam (0)
+    mask = cv2.inRange(hsv, lower_color, upper_color)
+
+    # Hitung persentase piksel tanaman
+    total_pixels = img_array.shape[0] * img_array.shape[1]
+    plant_ratio = cv2.countNonZero(mask) / total_pixels
+
+    return plant_ratio >= threshold, float(plant_ratio)
 
 print(f"Loading model config from: {CONFIG_PATH}")
 print(f"Loading model weights from: {WEIGHTS_PATH}")
@@ -226,8 +239,8 @@ def predict():
         # EfficientNet in TF2 expects inputs in [0, 255] and processes them internally.
         img_array = np.expand_dims(img_array, axis=0)  # Add batch dimension
 
-        # ---- Layer 1: Cek warna hijau dominan ----
-        green_ok, green_ratio = is_mostly_green(np.array(img))
+        # ---- Layer 1: Cek warna tanaman (HSV) ----
+        plant_ok, plant_ratio = is_plant_image(np.array(img))
 
         # ---- Layer 2 & 3: Run prediction + margin check ----
         predictions = model.predict(img_array)
@@ -240,8 +253,8 @@ def predict():
 
         # Tentukan alasan penolakan (untuk response)
         reject_reasons = []
-        if not green_ok:
-            reject_reasons.append(f"Warna hijau terlalu sedikit ({green_ratio * 100:.1f}%, minimal {GREEN_RATIO_THRESHOLD * 100:.0f}%)")
+        if not plant_ok:
+            reject_reasons.append(f"Warna tanaman terlalu sedikit ({plant_ratio * 100:.1f}%, minimal {PLANT_COLOR_RATIO * 100:.0f}%)")
         if margin < MARGIN_THRESHOLD:
             reject_reasons.append(f"Model terlalu ragu (margin top-1 vs top-2: {margin * 100:.1f}%, minimal {MARGIN_THRESHOLD * 100:.0f}%)")
         if confidence < CONFIDENCE_THRESHOLD:
@@ -272,7 +285,7 @@ def predict():
         }
 
         if predicted_class == "Unidentified Object":
-            response["green_ratio"] = round(green_ratio, 4)
+            response["plant_ratio"] = round(plant_ratio, 4)
             response["margin"] = round(margin, 4)
             response["reject_reasons"] = reject_reasons
             response["message"] = (

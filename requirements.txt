@@ -3,4 +3,5 @@ flask-cors==5.0.1
 tensorflow-cpu==2.21.0
 Pillow==11.1.0
 numpy>=1.26.4
+opencv-python-headless==4.11.0
 gunicorn==23.0.0
